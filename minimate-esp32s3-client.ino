@@ -17,6 +17,11 @@ constexpr size_t CHUNK_SAMPLES = 800;  // 50 ms, 1600 bytes of PCM16.
 constexpr size_t MIN_SAMPLES = SAMPLE_RATE * 4 / 10;
 constexpr size_t RECORDING_SAMPLES = SAMPLE_RATE * 5;
 constexpr uint32_t REPLY_TIMEOUT_MS = 120000;
+// Spoken replies are buffered whole, then played. The server caps them at 15 s
+// (REPLY_MAX_SECONDS in app/protocol.py). Without PSRAM the buffer holds 3 s.
+constexpr size_t REPLY_MAX_BYTES = SAMPLE_RATE * 2 * 15;
+constexpr size_t REPLY_FALLBACK_BYTES = SAMPLE_RATE * 2 * 3;
+constexpr size_t PLAYBACK_CHUNK_BYTES = 1600;
 
 // SSD1306 128x64 on I2C, and a push button from BUTTON_PIN to GND.
 constexpr int OLED_SDA = 8;
@@ -31,7 +36,7 @@ constexpr uint32_t RESULT_FACE_MS = 3000;
 // A full I2C frame takes ~25 ms. While recording, draw at half rate so audio reads keep up.
 constexpr uint32_t RECORDING_FRAME_MS = 133;
 
-enum class State { Idle, Recording, Waiting };
+enum class State { Idle, Recording, Waiting, Speaking };
 
 // IDs from the Minimate classifier's config.json id2label mapping.
 enum class IntentId : int8_t {
@@ -67,6 +72,7 @@ static_assert(sizeof(INTENT_FACES) / sizeof(INTENT_FACES[0]) ==
 
 State state = State::Idle;
 I2SClass microphone;
+I2SClass speaker;
 WebSocketsClient socket;
 Adafruit_SSD1306 display(OLED_WIDTH, OLED_HEIGHT, &Wire, -1);
 bool displayReady = false;
@@ -74,8 +80,18 @@ bool displayDirty = true;
 bool connected = false;
 bool resetConnection = false;
 size_t samplesSent = 0;
-size_t returnedAudioBytes = 0;
 uint32_t waitingSince = 0;
+
+// The reply is written by the socket callback while Waiting and read by the playback task
+// while Speaking, never both at once.
+uint8_t *replyAudio = nullptr;
+size_t replyCapacity = 0;
+size_t replyBytes = 0;
+size_t replyDropped = 0;
+TaskHandle_t playbackTask = nullptr;
+volatile bool playbackActive = false;
+volatile bool playbackStop = false;
+volatile bool playbackFailed = false;
 
 // Reply or error face shown for RESULT_FACE_MS while idle.
 Face resultFace = Face::Idle;
@@ -171,6 +187,7 @@ void renderText(const char *title, const char *detail) {
 Face currentFace(uint32_t now) {
   if (state == State::Recording) return Face::Listening;
   if (state == State::Waiting) return Face::Processing;
+  if (state == State::Speaking) return resultFace;
   if (resultFace != Face::Idle && now - resultSince < RESULT_FACE_MS) return resultFace;
   return Face::Idle;
 }
@@ -214,12 +231,60 @@ void updateDisplay() {
 }
 
 void resetRecording() {
+  if (state == State::Speaking) return;  // A reply already received keeps playing.
   if (state == State::Recording) {
     microphone.end();
   }
   state = State::Idle;
-  returnedAudioBytes = 0;
   displayDirty = true;
+}
+
+// Plays replyAudio on the MAX98357A, one reply per notification. Runs as its own task so the
+// OLED and WebSocket keep running while it waits on the I2S DMA buffers.
+void playbackLoop(void *) {
+  static const uint8_t silence[PLAYBACK_CHUNK_BYTES] = {};
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    speaker.setPins(SPEAKER_BCLK, SPEAKER_LRC, SPEAKER_DIN);
+    // Mono with both slots set sends each sample on left and right, which suits the
+    // MAX98357A's default (L+R)/2 mode.
+    if (speaker.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO,
+                      I2S_STD_SLOT_BOTH)) {
+      for (size_t offset = 0; offset < replyBytes && !playbackStop;) {
+        const size_t size = min(PLAYBACK_CHUNK_BYTES, replyBytes - offset);
+        const size_t written = speaker.write(replyAudio + offset, size);
+        if (!written) {
+          playbackFailed = true;
+          break;
+        }
+        offset += written;
+      }
+      // Push silence through the 90 ms of DMA buffers so the last word plays before the clock
+      // stops. Without a clock the amplifier shuts down, so it stays quiet between replies.
+      for (int i = 0; i < 4; ++i) speaker.write(silence, sizeof(silence));
+      speaker.end();
+    } else {
+      playbackFailed = true;
+    }
+    playbackActive = false;
+  }
+}
+
+void startPlayback() {
+  auto *samples = reinterpret_cast<int16_t *>(replyAudio);
+  const size_t count = replyBytes / 2;
+  if (SPEAKER_VOLUME < 100) {
+    for (size_t i = 0; i < count; ++i) {
+      samples[i] = static_cast<int16_t>(int32_t(samples[i]) * int32_t(SPEAKER_VOLUME) / 100);
+    }
+  }
+  deviceLog("Playing reply: %u ms", static_cast<unsigned>(count * 1000 / SAMPLE_RATE));
+  playbackStop = false;
+  playbackFailed = false;
+  playbackActive = true;
+  state = State::Speaking;
+  displayDirty = true;
+  xTaskNotifyGive(playbackTask);
 }
 
 void socketEvent(WStype_t type, uint8_t *payload, size_t length) {
@@ -232,14 +297,19 @@ void socketEvent(WStype_t type, uint8_t *payload, size_t length) {
     case WStype_DISCONNECTED:
       if (connected) {
         deviceLog("ASR disconnected. Any current recording was dropped.");
-        if (state != State::Idle) showResult(Face::Error);
+        if (state == State::Recording || state == State::Waiting) showResult(Face::Error);
       }
       connected = false;
       resetRecording();
       break;
     case WStype_BIN:
-      // The board has no playback hardware. Consume each chunk as it arrives.
-      if (state == State::Waiting) returnedAudioBytes += length;
+      if (state == State::Waiting) {
+        const size_t room = replyCapacity - replyBytes;
+        const size_t kept = length < room ? length : room;
+        if (kept) memcpy(replyAudio + replyBytes, payload, kept);
+        replyBytes += kept;
+        replyDropped += length - kept;
+      }
       break;
     case WStype_TEXT: {
       if (length == 1 && payload[0] >= '0' &&
@@ -255,11 +325,12 @@ void socketEvent(WStype_t type, uint8_t *payload, size_t length) {
         showResult(Face::Error);
       }
       if (state == State::Waiting) {
-        if (returnedAudioBytes > 0) {
-          deviceLog("Filtered audio received: %u bytes",
-                    static_cast<unsigned>(returnedAudioBytes));
-        }
         resetRecording();
+        if (replyDropped) {
+          deviceLog("Reply longer than the %u-byte buffer. Dropped %u bytes.",
+                    static_cast<unsigned>(replyCapacity), static_cast<unsigned>(replyDropped));
+        }
+        if (replyBytes >= 2) startPlayback();
       } else if (state == State::Recording) {
         // An early response means the server rejected the current recording.
         resetConnection = true;
@@ -318,6 +389,8 @@ void finishRecording() {
     return;
   }
   waitingSince = millis();
+  replyBytes = 0;
+  replyDropped = 0;
   state = State::Waiting;
   deviceLog("Waiting for transcription...");
 }
@@ -388,9 +461,25 @@ void onButton() {
     startRecording();
   } else if (state == State::Recording) {
     stopRecording();
+  } else if (state == State::Speaking) {
+    playbackStop = true;
+    deviceLog("Stopping the reply.");
   } else {
     deviceLog("Still waiting for the reply.");
   }
+}
+
+// Called every loop, also while Wi-Fi is down, so a reply always finishes.
+void finishPlayback() {
+  if (state != State::Speaking || playbackActive) return;
+  if (playbackFailed) {
+    deviceLog("Speaker I2S failed. Check the MAX98357A pins.");
+    showResult(Face::Error);
+  } else {
+    showResult(resultFace);  // Hold the reply face for RESULT_FACE_MS after speaking.
+  }
+  state = State::Idle;
+  displayDirty = true;
 }
 }  // namespace
 
@@ -405,6 +494,19 @@ void setup() {
   }
   updateDisplay();
   microphone.setTimeout(100);
+  speaker.setTimeout(500);
+  if (psramFound()) {
+    replyAudio = static_cast<uint8_t *>(ps_malloc(REPLY_MAX_BYTES));
+    replyCapacity = replyAudio ? REPLY_MAX_BYTES : 0;
+  }
+  if (!replyAudio) {
+    replyAudio = static_cast<uint8_t *>(malloc(REPLY_FALLBACK_BYTES));
+    replyCapacity = replyAudio ? REPLY_FALLBACK_BYTES : 0;
+    deviceLog("No PSRAM. Replies are cut to %u ms. Enable PSRAM under Tools.",
+              static_cast<unsigned>(replyCapacity * 1000 / (SAMPLE_RATE * 2)));
+  }
+  // Above the loop task's priority 1, so playback keeps the DMA fed during OLED updates.
+  xTaskCreatePinnedToCore(playbackLoop, "playback", 4096, nullptr, 2, &playbackTask, 1);
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -418,6 +520,7 @@ void setup() {
 }
 
 void loop() {
+  finishPlayback();
   static bool wifiWasUp = false;
   const bool wifiUp = WiFi.status() == WL_CONNECTED;
   if (wifiUp != wifiWasUp) {
@@ -431,7 +534,7 @@ void loop() {
     }
   }
   if (!wifiUp) {
-    if (connected || state != State::Idle) {
+    if (connected || state == State::Recording || state == State::Waiting) {
       resetRecording();
       socket.disconnect();
       connected = false;
