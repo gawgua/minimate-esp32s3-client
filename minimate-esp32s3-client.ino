@@ -1,19 +1,29 @@
 #include <Arduino.h>
 #include <esp_system.h>
 #include <stdarg.h>
+#include <algorithm>
+#include <atomic>
 #include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <Adafruit_ST7789.h>
 #include <ESP_I2S.h>
+#include <SPI.h>
 #include <WebSocketsClient.h>
 #include <WiFi.h>
-#include <Wire.h>
 
 #include "config.h"
-#include "face_frames_128x64.h"
+#include "face_frames_320x240.h"
+
+// Three tasks share the work, so a slow step in one never stalls the others:
+//   audio (core 1, priority 5): the only user of the mic and speaker I2S.
+//   net   (core 0, priority 3): next to the Wi-Fi stack, the only user of the WebSocket.
+//   ui    (Arduino loop, core 1, priority 1): state machine, button, serial, TFT.
+// They talk through queues and atomics. Mic audio passes through a ring buffer, so a Wi-Fi
+// stall delays sending instead of overflowing the 90 ms of mic DMA.
 
 namespace {
 constexpr uint32_t SAMPLE_RATE = 16000;
 constexpr size_t CHUNK_SAMPLES = 800;  // 50 ms, 1600 bytes of PCM16.
+constexpr size_t CHUNK_BYTES = CHUNK_SAMPLES * 2;
 constexpr size_t MIN_SAMPLES = SAMPLE_RATE * 4 / 10;
 constexpr size_t RECORDING_SAMPLES = SAMPLE_RATE * 5;
 constexpr uint32_t REPLY_TIMEOUT_MS = 120000;
@@ -21,20 +31,65 @@ constexpr uint32_t REPLY_TIMEOUT_MS = 120000;
 // (REPLY_MAX_SECONDS in app/protocol.py). Without PSRAM the buffer holds 3 s.
 constexpr size_t REPLY_MAX_BYTES = SAMPLE_RATE * 2 * 15;
 constexpr size_t REPLY_FALLBACK_BYTES = SAMPLE_RATE * 2 * 3;
+// Mic audio waiting to be sent. With PSRAM it holds a whole recording; without, 1 s.
+constexpr size_t MIC_BUFFER_BYTES = RECORDING_SAMPLES * 2;
+constexpr size_t MIC_FALLBACK_BYTES = SAMPLE_RATE * 2;
 constexpr size_t PLAYBACK_CHUNK_BYTES = 1600;
 
-// SSD1306 128x64 on I2C, and a push button from BUTTON_PIN to GND.
-constexpr int OLED_SDA = 8;
-constexpr int OLED_SCL = 9;
-constexpr uint8_t OLED_ADDRESS = 0x3C;
-constexpr int OLED_WIDTH = 128;
-constexpr int OLED_HEIGHT = 64;
-constexpr int BUTTON_PIN = 7;
+// ST7789 2.0" 240x320 TFT on hardware SPI (the S3's FSPI pins), used in landscape.
+constexpr int TFT_SCLK = 12;
+constexpr int TFT_MOSI = 11;
+constexpr int TFT_CS = 10;
+constexpr int TFT_DC = 9;
+constexpr int TFT_RST = 8;
+constexpr uint32_t TFT_SPI_HZ = 40000000;
+constexpr int SCREEN_WIDTH = FACE_TFT_WIDTH;
+constexpr int SCREEN_HEIGHT = FACE_TFT_HEIGHT;
+constexpr size_t ROW_BYTES = SCREEN_WIDTH / 8;
+constexpr uint16_t FACE_COLOR = 0x9F3F;  // RGB565 for #9EE7FF.
+constexpr uint16_t BACKGROUND = 0x0000;
+// The progress bar sits in the blank rows under the face, 1 px in from the edges.
+constexpr int BAR_TOP = FACE_TFT_FACE_ROWS + 1;
+constexpr int BAR_HEIGHT = SCREEN_HEIGHT - FACE_TFT_FACE_ROWS - 2;
+// A push button from BUTTON_PIN to GND.
+constexpr int BUTTON_PIN = 14;
 constexpr uint32_t DEBOUNCE_MS = 30;
 // How long a reply or error face stays before the idle face returns.
 constexpr uint32_t RESULT_FACE_MS = 3000;
-// A full I2C frame takes ~25 ms. While recording, draw at half rate so audio reads keep up.
-constexpr uint32_t RECORDING_FRAME_MS = 133;
+constexpr uint32_t UI_PERIOD_MS = 5;
+
+// Focus timer. The server sends the commands; this board owns the countdown.
+constexpr uint32_t FOCUS_MAX_SECONDS = 3600;  // MAX_FOCUS_SECONDS in app/focus.py.
+constexpr uint32_t FOCUS_CANCEL_HOLD_MS = 5000;  // Holding the button this long cancels it.
+constexpr uint32_t FOCUS_DONE_MS = 8000;         // How long 00:00:00 stays after the alarm starts.
+constexpr int ALARM_BEEPS = 4;
+constexpr int ALARM_HZ = 880;
+constexpr int ALARM_ON_MS = 220;
+constexpr int ALARM_OFF_MS = 180;
+// The countdown ring: a circle outline that unwinds clockwise from 12 o'clock.
+constexpr int RING_CX = SCREEN_WIDTH / 2;
+constexpr int RING_CY = SCREEN_HEIGHT / 2;
+constexpr int RING_OUTER = 116;
+constexpr int RING_INNER = 104;
+constexpr int RING_SEGMENTS = 360;
+constexpr uint16_t RING_COLOR = 0x1656;   // Teal #14C8B4.
+constexpr uint16_t TRACK_COLOR = 0x09C7;  // Dark teal #0B3A38, the part already elapsed.
+constexpr uint16_t HOURS_COLOR = 0xFFE0;    // Yellow.
+constexpr uint16_t MINUTES_COLOR = 0x3EF0;  // Green #3DDC84.
+constexpr uint16_t SECONDS_COLOR = 0x4D1F;  // Blue #4DA3FF.
+constexpr uint16_t COLON_COLOR = 0xBDF7;
+// HH:MM:SS in the 5x7 font at size 4 is 8 cells of 24 px, centred in the ring.
+constexpr int DIGITS_SIZE = 4;
+constexpr int DIGITS_X = (SCREEN_WIDTH - 8 * 6 * DIGITS_SIZE) / 2;
+constexpr int DIGITS_Y = RING_CY - 4 * DIGITS_SIZE;
+
+constexpr BaseType_t NET_CORE = 0;  // Where Arduino runs the Wi-Fi stack.
+constexpr BaseType_t AUDIO_CORE = 1;
+constexpr UBaseType_t NET_PRIORITY = 3;
+constexpr UBaseType_t AUDIO_PRIORITY = 5;  // Above the Arduino loop's 1.
+// Stack sizes in bytes. Wi-Fi start, the WebSocket connect and log formatting all run on net.
+constexpr uint32_t NET_STACK = 16384;
+constexpr uint32_t AUDIO_STACK = 8192;
 
 enum class State { Idle, Recording, Waiting, Speaking };
 
@@ -49,6 +104,7 @@ enum class IntentId : int8_t {
   RepeatResponse = 5,
   ScheduleReminder = 6,
 };
+constexpr int32_t UNEXPECTED_REPLY = 100;
 
 // Indexed by IntentId.
 const char *const INTENT_NAMES[] = {
@@ -70,50 +126,126 @@ static_assert(sizeof(INTENT_FACES) / sizeof(INTENT_FACES[0]) ==
                   static_cast<int>(IntentId::ScheduleReminder) + 1,
               "Give every intent a face");
 
-State state = State::Idle;
-I2SClass microphone;
-I2SClass speaker;
-WebSocketsClient socket;
-Adafruit_SSD1306 display(OLED_WIDTH, OLED_HEIGHT, &Wire, -1);
-bool displayReady = false;
-bool displayDirty = true;
-bool connected = false;
-bool resetConnection = false;
-size_t samplesSent = 0;
-uint32_t waitingSince = 0;
+// ---- Messages between tasks ----
+enum class Event : uint8_t {
+  Connected,
+  Disconnected,
+  MicStarted,
+  MicFailed,     // value: MicError
+  MicDone,       // value: 1 if finished (END queued), 0 if aborted; bytes: audio dropped
+  SendFailed,
+  Reply,         // value: intent ID, -1, or UNEXPECTED_REPLY; bytes, dropped: reply audio
+  PlaybackDone,  // value: 1 if the speaker failed
+  Focus,         // value: FocusAction; bytes: seconds for Start
+  BeepDone,      // value: 1 if the speaker failed
+};
+struct UiEvent {
+  Event type;
+  int32_t value;
+  uint32_t bytes;
+  uint32_t dropped;
+};
+enum MicError : int32_t { MicBeginFailed, MicWarmUpFailed, MicReadFailed };
+const char *const MIC_ERRORS[] = {
+    "Could not start I2S. Check microphone pins.",
+    "I2S warm-up failed. Check microphone wiring.",
+    "I2S read failed. Dropping recording.",
+};
+enum class AudioJob : uint8_t { Record, Play, Beep };
+struct AudioCommand {
+  AudioJob job;
+  uint32_t bytes;
+};
+enum class NetCommand : uint8_t { End, Disconnect };
+enum class MicStop : uint8_t { None, Finish, Abort };
+enum class FocusAction : int32_t { Start, Pause, Resume, Stop };
+enum class FocusKind : uint8_t { Idle, Running, Paused, Done };
+// What the board reports to the server before END, indexed by the report code below.
+const char *const FOCUS_REPORT_NAMES[] = {"idle", "running", "paused"};
 
-// The reply is written by the socket callback while Waiting and read by the playback task
-// while Speaking, never both at once.
+QueueHandle_t uiEvents;
+QueueHandle_t audioCommands;
+QueueHandle_t netCommands;
+TaskHandle_t netHandle = nullptr;
+TaskHandle_t audioHandle = nullptr;
+
+// ---- Shared state ----
+std::atomic<bool> connected{false};
+std::atomic<size_t> micSamples{0};
+std::atomic<MicStop> micStop{MicStop::None};
+std::atomic<bool> playbackStop{false};
+// The UI task publishes the timer for the net task: 0 idle, 1 running, 2 paused.
+std::atomic<uint8_t> focusReportKind{0};
+std::atomic<uint32_t> focusReportSeconds{0};
+// Ring buffer from the audio task to the net task. The counters only grow; a byte's
+// position is its counter modulo micCapacity.
+uint8_t *micAudio = nullptr;
+size_t micCapacity = 0;
+std::atomic<size_t> micWritten{0};
+std::atomic<size_t> micSent{0};
+// Written by the net task while it accepts a reply, then read by the audio task after the
+// Reply event hands it over. Never both at once.
 uint8_t *replyAudio = nullptr;
 size_t replyCapacity = 0;
+
+// ---- Audio task only ----
+I2SClass microphone;
+I2SClass speaker;
+// INMP441 sends 24-bit samples at the start of a 32-bit I2S slot.
+uint32_t slots[CHUNK_SAMPLES];
+uint8_t pcm[CHUNK_BYTES];
+
+// ---- Net task only ----
+WebSocketsClient socket;
+bool acceptingReply = false;
 size_t replyBytes = 0;
 size_t replyDropped = 0;
-TaskHandle_t playbackTask = nullptr;
-volatile bool playbackActive = false;
-volatile bool playbackStop = false;
-volatile bool playbackFailed = false;
 
+// ---- UI task only ----
+State state = State::Idle;
+uint32_t waitingSince = 0;
+Adafruit_ST7789 tft(&SPI, TFT_CS, TFT_DC, TFT_RST);
+bool displayDirty = true;
+// What the panel shows, so each frame only sends the rows and columns that changed.
+uint8_t shownPixels[FACE_TFT_FRAME_BYTES];
+uint16_t lineColors[SCREEN_WIDTH];
 // Reply or error face shown for RESULT_FACE_MS while idle.
 Face resultFace = Face::Idle;
 uint32_t resultSince = 0;
-// Face on screen. Face::Count means a text screen is showing.
+// Face on screen. Face::Count until the first frame is drawn.
 Face shownFace = Face::Count;
 uint32_t faceSince = 0;
 uint8_t shownFrame = 0;
-uint32_t drawnAt = 0;
+int shownBar = 0;
+// Focus timer state. endsAt is a millis() time while running; leftMs holds the time while paused.
+FocusKind focusKind = FocusKind::Idle;
+uint32_t focusTotalMs = 0;
+uint32_t focusEndsAt = 0;
+uint32_t focusLeftMs = 0;
+uint32_t focusDoneAt = 0;
+bool alarmPending = false;  // The timer ended but the speaker is busy.
+bool alarmRinging = false;
+// What the panel shows for the countdown, so each pass only redraws what changed.
+bool focusOnScreen = false;
+bool focusViewDirty = false;
+int ringElapsed = -1;
+bool ringLit = true;
+int shownHours = -1;
+int shownMinutes = -1;
+int shownSeconds = -1;
+bool digitsVisible = true;
 
-// INMP441 sends 24-bit samples at the start of a 32-bit I2S slot.
-uint32_t slots[CHUNK_SAMPLES];
-uint8_t pcm[CHUNK_SAMPLES * 2];
-
+// ---- Logging, from any task ----
 // Log lines go to Serial and to the server's /dashboard, so logs stay visible on external
 // power without USB. Lines wait here while the server is unreachable; the oldest drop first.
 constexpr size_t LOG_QUEUE_LINES = 24;
 constexpr size_t LOG_LINE_CHARS = 160;
+SemaphoreHandle_t logLock;
 char logQueue[LOG_QUEUE_LINES][LOG_LINE_CHARS];
 size_t logHead = 0;
 size_t logCount = 0;
 size_t logsDropped = 0;
+uint32_t logHeadSeq = 0;  // Counts head moves, so the net task never pops a line it didn't send.
 
 void deviceLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void deviceLog(const char *format, ...) {
@@ -127,31 +259,28 @@ void deviceLog(const char *format, ...) {
   va_start(args, format);
   vsnprintf(line + prefix, sizeof(line) - prefix, format, args);
   va_end(args);
+  xSemaphoreTake(logLock, portMAX_DELAY);
   Serial.println(line + 4);  // Serial shows the line without the LOG prefix.
   if (logCount == LOG_QUEUE_LINES) {
     logHead = (logHead + 1) % LOG_QUEUE_LINES;
     --logCount;
     ++logsDropped;
+    ++logHeadSeq;
   }
   memcpy(logQueue[(logHead + logCount) % LOG_QUEUE_LINES], line, sizeof(line));
   ++logCount;
+  xSemaphoreGive(logLock);
 }
 
-void flushLogs() {
-  if (!connected) return;
-  if (logsDropped) {
-    char note[64];
-    snprintf(note, sizeof(note), "LOG %u older lines dropped while offline",
-             static_cast<unsigned>(logsDropped));
-    if (!socket.sendTXT(note)) return;
-    logsDropped = 0;
-  }
-  while (logCount) {
-    if (!socket.sendTXT(logQueue[logHead])) return;  // Keep the line and retry next loop.
-    logHead = (logHead + 1) % LOG_QUEUE_LINES;
-    --logCount;
+void postUi(Event type, int32_t value = 0, uint32_t bytes = 0, uint32_t dropped = 0) {
+  const UiEvent event{type, value, bytes, dropped};
+  // The UI drains its queue every 5 ms, so this only waits if it is badly stuck.
+  if (xQueueSend(uiEvents, &event, pdMS_TO_TICKS(1000)) != pdTRUE) {
+    Serial.println("UI event queue full");
   }
 }
+
+void sendNet(NetCommand command) { xQueueSend(netCommands, &command, pdMS_TO_TICKS(1000)); }
 
 const char *resetReason() {
   switch (esp_reset_reason()) {
@@ -167,21 +296,337 @@ const char *resetReason() {
   }
 }
 
+// ======================= Audio task (core 1) =======================
+
+bool writeMic(const uint8_t *data, size_t size) {
+  const size_t written = micWritten.load(std::memory_order_relaxed);
+  if (written + size - micSent.load(std::memory_order_acquire) > micCapacity) return false;
+  const size_t offset = written % micCapacity;
+  const size_t first = std::min(size, micCapacity - offset);
+  memcpy(micAudio + offset, data, first);
+  memcpy(micAudio, data + first, size - first);
+  micWritten.store(written + size, std::memory_order_release);
+  return true;
+}
+
+void record() {
+  microphone.setPins(MIC_SCK, MIC_WS, -1, MIC_SD);
+  const auto micSlot = MIC_SLOT == 0 ? I2S_STD_SLOT_LEFT : I2S_STD_SLOT_RIGHT;
+  if (!microphone.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT,
+                        I2S_SLOT_MODE_MONO, micSlot)) {
+    postUi(Event::MicFailed, MicBeginFailed);
+    return;
+  }
+  // Discard 300 ms so the microphone can settle after its clock starts.
+  for (int chunk = 0; chunk < 6; ++chunk) {
+    if (microphone.readBytes(reinterpret_cast<char *>(slots), sizeof(slots)) != sizeof(slots)) {
+      microphone.end();
+      postUi(Event::MicFailed, MicWarmUpFailed);
+      return;
+    }
+  }
+  postUi(Event::MicStarted);
+  size_t samples = 0;
+  uint32_t dropped = 0;
+  bool finished = false;
+  for (;;) {
+    const size_t bytesRead = microphone.readBytes(reinterpret_cast<char *>(slots), sizeof(slots));
+    if (!bytesRead || bytesRead % sizeof(slots[0]) != 0) {
+      microphone.end();
+      postUi(Event::MicFailed, MicReadFailed);
+      return;
+    }
+    const size_t count = std::min(bytesRead / sizeof(slots[0]), RECORDING_SAMPLES - samples);
+    for (size_t i = 0; i < count; ++i) {
+      // Keep the top 16 bits of the selected slot and write them little-endian.
+      pcm[2 * i] = static_cast<uint8_t>(slots[i] >> 16);
+      pcm[2 * i + 1] = static_cast<uint8_t>(slots[i] >> 24);
+    }
+    if (!writeMic(pcm, count * 2)) dropped += count * 2;  // Only when Wi-Fi falls 1 s behind.
+    samples += count;
+    micSamples.store(samples);
+    const MicStop stop = micStop.load();
+    if (samples == RECORDING_SAMPLES || stop == MicStop::Finish) {
+      finished = true;
+      break;
+    }
+    if (stop == MicStop::Abort) break;
+  }
+  microphone.end();
+  // Queued after the last write, so the net task sends every byte before END.
+  if (finished) sendNet(NetCommand::End);
+  postUi(Event::MicDone, finished, dropped);
+}
+
+void play(size_t bytes) {
+  static const uint8_t silence[PLAYBACK_CHUNK_BYTES] = {};
+  auto *samples = reinterpret_cast<int16_t *>(replyAudio);
+  if (SPEAKER_VOLUME < 100) {
+    for (size_t i = 0; i < bytes / 2; ++i) {
+      samples[i] = static_cast<int16_t>(int32_t(samples[i]) * int32_t(SPEAKER_VOLUME) / 100);
+    }
+  }
+  bool failed = false;
+  speaker.setPins(SPEAKER_BCLK, SPEAKER_LRC, SPEAKER_DIN);
+  // Mono with both slots set sends each sample on left and right, which suits the
+  // MAX98357A's default (L+R)/2 mode.
+  if (speaker.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO,
+                    I2S_STD_SLOT_BOTH)) {
+    for (size_t offset = 0; offset < bytes && !playbackStop.load();) {
+      const size_t written =
+          speaker.write(replyAudio + offset, std::min(PLAYBACK_CHUNK_BYTES, bytes - offset));
+      if (!written) {
+        failed = true;
+        break;
+      }
+      offset += written;
+    }
+    // Push silence through the 90 ms of DMA buffers so the last word plays before the clock
+    // stops. Without a clock the amplifier shuts down, so it stays quiet between replies.
+    for (int i = 0; i < 4; ++i) speaker.write(silence, sizeof(silence));
+    speaker.end();
+  } else {
+    failed = true;
+  }
+  postUi(Event::PlaybackDone, failed);
+}
+
+// The focus timer's alarm: a few beeps, built on the fly so the reply buffer stays free.
+void beep() {
+  static const uint8_t silence[PLAYBACK_CHUNK_BYTES] = {};
+  static int16_t block[SAMPLE_RATE / 100];  // 10 ms.
+  const int32_t amplitude = 20000 * int32_t(SPEAKER_VOLUME) / 100;
+  bool failed = false;
+  speaker.setPins(SPEAKER_BCLK, SPEAKER_LRC, SPEAKER_DIN);
+  if (speaker.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO,
+                    I2S_STD_SLOT_BOTH)) {
+    float phase = 0;
+    for (int count = 0; count < ALARM_BEEPS && !failed && !playbackStop.load(); ++count) {
+      for (int ms = 0; ms < ALARM_ON_MS + ALARM_OFF_MS && !playbackStop.load(); ms += 10) {
+        const bool on = ms < ALARM_ON_MS;
+        for (size_t i = 0; i < SAMPLE_RATE / 100; ++i) {
+          block[i] = on ? static_cast<int16_t>(amplitude * sinf(phase)) : 0;
+          phase += 2 * PI * ALARM_HZ / SAMPLE_RATE;
+          if (phase > 2 * PI) phase -= 2 * PI;
+        }
+        if (!speaker.write(reinterpret_cast<uint8_t *>(block), sizeof(block))) {
+          failed = true;
+          break;
+        }
+      }
+    }
+    for (int i = 0; i < 4; ++i) speaker.write(silence, sizeof(silence));
+    speaker.end();
+  } else {
+    failed = true;
+  }
+  postUi(Event::BeepDone, failed);
+}
+
+void audioTask(void *) {
+  AudioCommand command;
+  for (;;) {
+    if (xQueueReceive(audioCommands, &command, portMAX_DELAY) != pdTRUE) continue;
+    if (command.job == AudioJob::Record) {
+      record();
+    } else if (command.job == AudioJob::Beep) {
+      beep();
+    } else {
+      play(command.bytes);
+    }
+  }
+}
+
+// ======================= Net task (core 0) =======================
+
+void discardMicAudio() {
+  micSent.store(micWritten.load(std::memory_order_acquire), std::memory_order_release);
+}
+
+void dropConnection() {
+  acceptingReply = false;
+  discardMicAudio();
+  socket.disconnect();  // Runs socketEvent(WStype_DISCONNECTED) before returning.
+}
+
+// Sends every mic byte written so far. Returns false if the connection failed.
+bool sendMicAudio() {
+  for (;;) {
+    const size_t sent = micSent.load(std::memory_order_relaxed);
+    const size_t available = micWritten.load(std::memory_order_acquire) - sent;
+    if (!available) return true;
+    if (!connected.load()) {
+      discardMicAudio();  // The recording is already aborted.
+      return false;
+    }
+    const size_t offset = sent % micCapacity;
+    const size_t size = std::min({available, CHUNK_BYTES, micCapacity - offset});
+    if (!socket.sendBIN(micAudio + offset, size)) {
+      deviceLog("Could not send audio. Dropping recording.");
+      dropConnection();
+      postUi(Event::SendFailed);
+      return false;
+    }
+    micSent.store(sent + size, std::memory_order_release);
+  }
+}
+
+void sendEnd() {
+  if (!sendMicAudio()) return;  // Everything recorded goes out before END.
+  replyBytes = 0;
+  replyDropped = 0;
+  acceptingReply = true;
+  // The server answers check_focus_session from this. Old servers ignore it.
+  char focus[32];
+  snprintf(focus, sizeof(focus), "FOCUS %s %lu", FOCUS_REPORT_NAMES[focusReportKind.load()],
+           static_cast<unsigned long>(focusReportSeconds.load()));
+  if (!connected.load() || !socket.sendTXT(focus) || !socket.sendTXT("END")) {
+    deviceLog("Could not send END.");
+    dropConnection();
+    postUi(Event::SendFailed);
+  }
+}
+
+void flushLogs() {
+  char line[LOG_LINE_CHARS];
+  while (connected.load()) {
+    xSemaphoreTake(logLock, portMAX_DELAY);
+    const size_t dropped = logsDropped;
+    const size_t count = logCount;
+    const uint32_t seq = logHeadSeq;
+    if (count) memcpy(line, logQueue[logHead], sizeof(line));
+    xSemaphoreGive(logLock);
+    if (dropped) {
+      snprintf(line, sizeof(line), "LOG %u older lines dropped while offline",
+               static_cast<unsigned>(dropped));
+      if (!socket.sendTXT(line)) return;
+      xSemaphoreTake(logLock, portMAX_DELAY);
+      logsDropped -= dropped;
+      xSemaphoreGive(logLock);
+      continue;
+    }
+    if (!count || !socket.sendTXT(line)) return;  // Keep the line and retry next loop.
+    xSemaphoreTake(logLock, portMAX_DELAY);
+    if (logHeadSeq == seq) {
+      logHead = (logHead + 1) % LOG_QUEUE_LINES;
+      --logCount;
+      ++logHeadSeq;
+    }
+    xSemaphoreGive(logLock);
+  }
+}
+
+void socketEvent(WStype_t type, uint8_t *payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:
+      connected = true;
+      socket.sendTXT("CAP focus");  // Tells the server it may send focus commands.
+      deviceLog("ASR connected. Press the button or enter r to record, s to stop.");
+      postUi(Event::Connected);
+      break;
+    case WStype_DISCONNECTED:
+      acceptingReply = false;
+      discardMicAudio();
+      if (connected.exchange(false)) {
+        deviceLog("ASR disconnected. Any current recording was dropped.");
+        postUi(Event::Disconnected);
+      }
+      break;
+    case WStype_BIN:
+      if (acceptingReply) {
+        const size_t kept = std::min(length, replyCapacity - replyBytes);
+        if (kept) memcpy(replyAudio + replyBytes, payload, kept);
+        replyBytes += kept;
+        replyDropped += length - kept;
+      }
+      break;
+    case WStype_TEXT: {
+      if (length >= 6 && !memcmp(payload, "FOCUS ", 6)) {
+        // A focus command arrives before the reply audio and is not the end of the reply.
+        char text[32] = {};
+        memcpy(text, payload, std::min(length, sizeof(text) - 1));
+        unsigned long seconds = 0;
+        if (sscanf(text, "FOCUS start %lu", &seconds) == 1) {
+          postUi(Event::Focus, static_cast<int32_t>(FocusAction::Start), seconds);
+        } else if (!strcmp(text, "FOCUS pause")) {
+          postUi(Event::Focus, static_cast<int32_t>(FocusAction::Pause));
+        } else if (!strcmp(text, "FOCUS resume")) {
+          postUi(Event::Focus, static_cast<int32_t>(FocusAction::Resume));
+        } else if (!strcmp(text, "FOCUS stop")) {
+          postUi(Event::Focus, static_cast<int32_t>(FocusAction::Stop));
+        } else {
+          deviceLog("Ignored focus frame: %s", text);
+        }
+        break;
+      }
+      int32_t intent = UNEXPECTED_REPLY;
+      if (length == 1 && payload[0] >= '0' &&
+          payload[0] <= '0' + static_cast<int>(IntentId::ScheduleReminder)) {
+        intent = payload[0] - '0';
+      } else if (length == 2 && payload[0] == '-' && payload[1] == '1') {
+        intent = static_cast<int32_t>(IntentId::None);
+      }
+      const bool wasAccepting = acceptingReply;
+      acceptingReply = false;  // The text frame ends the reply. Hand the buffer over.
+      postUi(Event::Reply, intent, wasAccepting ? replyBytes : 0,
+             wasAccepting ? replyDropped : 0);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void netTask(void *) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  socket.begin(ASR_HOST, ASR_PORT, "/ws/asr", "");
+  socket.onEvent(socketEvent);
+  socket.setReconnectInterval(2000);
+  socket.enableHeartbeat(15000, 3000, 2);
+  bool wifiWasUp = false;
+  for (;;) {
+    const bool wifiUp = WiFi.status() == WL_CONNECTED;
+    if (wifiUp != wifiWasUp) {
+      wifiWasUp = wifiUp;
+      if (wifiUp) {
+        deviceLog("Wi-Fi connected, IP %s, RSSI %d dBm", WiFi.localIP().toString().c_str(),
+                  WiFi.RSSI());
+      } else {
+        deviceLog("Wi-Fi lost");
+      }
+    }
+    if (!wifiUp) {
+      if (connected.load()) dropConnection();
+      discardMicAudio();
+      NetCommand command;
+      while (xQueueReceive(netCommands, &command, 0) == pdTRUE) {
+        if (command == NetCommand::End) postUi(Event::SendFailed);
+      }
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+    socket.loop();
+    sendMicAudio();
+    NetCommand command;
+    while (xQueueReceive(netCommands, &command, 0) == pdTRUE) {
+      if (command == NetCommand::End) {
+        sendEnd();
+      } else {
+        dropConnection();
+      }
+    }
+    flushLogs();
+    vTaskDelay(1);  // Lets core 0's idle task run, which the task watchdog checks.
+  }
+}
+
+// ======================= UI task (Arduino loop, core 1) =======================
+
 void showResult(Face face) {
   resultFace = face;
   resultSince = millis();
-}
-
-void renderText(const char *title, const char *detail) {
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(2);
-  display.setCursor(0, 0);
-  display.print(title);
-  display.setTextSize(1);
-  display.setCursor(0, 24);
-  display.print(detail);
-  display.display();
 }
 
 Face currentFace(uint32_t now) {
@@ -192,158 +637,280 @@ Face currentFace(uint32_t now) {
   return Face::Idle;
 }
 
-void updateDisplay() {
-  if (!displayReady) return;
-  if (WiFi.status() != WL_CONNECTED || !connected) {
-    // Text screens help with setup. Draw them once per change.
-    if (displayDirty) {
-      WiFi.status() != WL_CONNECTED ? renderText("Wi-Fi...", "Connecting to Wi-Fi")
-                                    : renderText("Server...", "Connecting to ASR");
-      shownFace = Face::Count;
+// Sends the changed part of frame, in runs of changed rows narrowed to their changed columns.
+void drawFrame(const uint8_t *frame) {
+  tft.startWrite();
+  for (int y = 0; y < FACE_TFT_FACE_ROWS;) {
+    if (!memcmp(frame + y * ROW_BYTES, shownPixels + y * ROW_BYTES, ROW_BYTES)) {
+      ++y;
+      continue;
     }
-    displayDirty = false;
+    int end = y;
+    size_t first = ROW_BYTES, last = 0;
+    while (end < FACE_TFT_FACE_ROWS) {
+      const uint8_t *next = frame + end * ROW_BYTES;
+      const uint8_t *seen = shownPixels + end * ROW_BYTES;
+      if (!memcmp(next, seen, ROW_BYTES)) break;
+      for (size_t i = 0; i < ROW_BYTES; ++i) {
+        if (next[i] != seen[i]) {
+          first = std::min(first, i);
+          last = std::max(last, i);
+        }
+      }
+      ++end;
+    }
+    const int x = first * 8;
+    const int width = (last - first + 1) * 8;
+    tft.setAddrWindow(x, y, width, end - y);
+    for (int row = y; row < end; ++row) {
+      const uint8_t *bits = frame + row * ROW_BYTES + first;
+      for (int px = 0; px < width; ++px) {
+        lineColors[px] = (bits[px >> 3] & (0x80 >> (px & 7))) ? FACE_COLOR : BACKGROUND;
+      }
+      tft.writePixels(lineColors, width);
+      memcpy(shownPixels + row * ROW_BYTES + first, frame + row * ROW_BYTES + first,
+             last - first + 1);
+    }
+    y = end;
+  }
+  tft.endWrite();
+}
+
+void drawBar(int width) {
+  if (width < shownBar) {
+    tft.fillRect(0, BAR_TOP, SCREEN_WIDTH, BAR_HEIGHT, BACKGROUND);
+    shownBar = 0;
+  }
+  if (width > shownBar) {
+    tft.fillRect(shownBar, BAR_TOP, width - shownBar, BAR_HEIGHT, FACE_COLOR);
+    shownBar = width;
+  }
+}
+
+// ---- Focus countdown view ----
+
+uint32_t focusRemainingMs(uint32_t now) {
+  if (focusKind == FocusKind::Running) {
+    const int32_t left = static_cast<int32_t>(focusEndsAt - now);
+    return left > 0 ? left : 0;
+  }
+  return focusKind == FocusKind::Paused ? focusLeftMs : 0;
+}
+
+// One 1-degree slice of the ring, a little wider than its step so neighbours leave no gap.
+void drawRingSegment(int index, uint16_t color) {
+  const float step = 2 * PI / RING_SEGMENTS;
+  const float a0 = (index - 0.3f) * step;
+  const float a1 = (index + 1.3f) * step;
+  // Angles run clockwise from 12 o'clock.
+  const int xo0 = RING_CX + lroundf(RING_OUTER * sinf(a0));
+  const int yo0 = RING_CY - lroundf(RING_OUTER * cosf(a0));
+  const int xo1 = RING_CX + lroundf(RING_OUTER * sinf(a1));
+  const int yo1 = RING_CY - lroundf(RING_OUTER * cosf(a1));
+  const int xi0 = RING_CX + lroundf(RING_INNER * sinf(a0));
+  const int yi0 = RING_CY - lroundf(RING_INNER * cosf(a0));
+  const int xi1 = RING_CX + lroundf(RING_INNER * sinf(a1));
+  const int yi1 = RING_CY - lroundf(RING_INNER * cosf(a1));
+  tft.fillTriangle(xo0, yo0, xo1, yo1, xi0, yi0, color);
+  tft.fillTriangle(xo1, yo1, xi1, yi1, xi0, yi0, color);
+}
+
+// Redraws the whole ring: the first `elapsed` slices as track, the rest teal if lit.
+void drawRing(int elapsed, bool lit) {
+  for (int i = 0; i < RING_SEGMENTS; ++i) {
+    drawRingSegment(i, (lit && i >= elapsed) ? RING_COLOR : TRACK_COLOR);
+  }
+}
+
+void drawDigits(int column, int value, uint16_t color) {
+  char text[4];
+  snprintf(text, sizeof(text), "%02d", value);
+  tft.setTextColor(color, BACKGROUND);
+  tft.setCursor(DIGITS_X + column * 6 * DIGITS_SIZE, DIGITS_Y);
+  tft.print(text);
+}
+
+void drawColons(uint16_t color) {
+  tft.setTextColor(color, BACKGROUND);
+  tft.setCursor(DIGITS_X + 2 * 6 * DIGITS_SIZE, DIGITS_Y);
+  tft.print(':');
+  tft.setCursor(DIGITS_X + 5 * 6 * DIGITS_SIZE, DIGITS_Y);
+  tft.print(':');
+}
+
+// The countdown replaces the face while a session runs and the board is idle, and during the
+// alarm. Recording, waiting and speaking still show faces.
+bool focusViewWanted(uint32_t now) {
+  if (focusKind == FocusKind::Idle) return false;
+  if (focusKind == FocusKind::Done && alarmRinging) return true;
+  if (state != State::Idle) return false;
+  return !(resultFace != Face::Idle && now - resultSince < RESULT_FACE_MS);
+}
+
+void drawFocusView(uint32_t now) {
+  const bool done = focusKind == FocusKind::Done;
+  const uint32_t leftMs = focusRemainingMs(now);
+  const uint32_t seconds = (leftMs + 999) / 1000;
+  const int elapsed =
+      (done || !focusTotalMs)
+          ? 0
+          : static_cast<int>(uint64_t(focusTotalMs - leftMs) * RING_SEGMENTS / focusTotalMs);
+  // The ring flashes when the time is up. Paused sessions blink the digits instead.
+  const bool lit = !done || (((now - focusDoneAt) / 400) & 1) == 0;
+  const bool visible = focusKind != FocusKind::Paused || ((now / 600) & 1) == 0;
+  if (!focusOnScreen || focusViewDirty) {
+    tft.fillScreen(BACKGROUND);
+    focusOnScreen = true;
+    focusViewDirty = false;
+    ringElapsed = -1;
+    shownHours = shownMinutes = shownSeconds = -1;
+    digitsVisible = visible;
+    tft.setTextSize(DIGITS_SIZE);
+    tft.setTextWrap(false);
+    drawColons(visible ? COLON_COLOR : BACKGROUND);
+  }
+  if (ringElapsed < 0 || elapsed < ringElapsed || lit != ringLit) {
+    drawRing(elapsed, lit);
+  } else if (elapsed > ringElapsed) {
+    for (int i = ringElapsed; i < elapsed; ++i) drawRingSegment(i, TRACK_COLOR);
+  }
+  ringElapsed = elapsed;
+  ringLit = lit;
+  const int hours = seconds / 3600;
+  const int minutes = seconds % 3600 / 60;
+  const int secs = seconds % 60;
+  const bool all = visible != digitsVisible;
+  if (all) {
+    digitsVisible = visible;
+    drawColons(visible ? COLON_COLOR : BACKGROUND);
+  }
+  if (all || hours != shownHours) drawDigits(0, hours, visible ? HOURS_COLOR : BACKGROUND);
+  if (all || minutes != shownMinutes) drawDigits(3, minutes, visible ? MINUTES_COLOR : BACKGROUND);
+  if (all || secs != shownSeconds) drawDigits(6, secs, visible ? SECONDS_COLOR : BACKGROUND);
+  shownHours = hours;
+  shownMinutes = minutes;
+  shownSeconds = secs;
+}
+
+// Back to faces: clear the countdown, and make the face cache match the black panel.
+void leaveFocusView() {
+  tft.fillScreen(BACKGROUND);
+  memset(shownPixels, 0, sizeof(shownPixels));
+  focusOnScreen = false;
+  shownFace = Face::Count;
+  shownBar = 0;
+  displayDirty = true;
+}
+
+// Faces only, never text. While Wi-Fi or the server connects, the state is Idle, so the idle
+// face shows; the device log says what is happening.
+void updateDisplay() {
+  const uint32_t now = millis();
+  if (focusViewWanted(now)) {
+    drawFocusView(now);
     return;
   }
-  const uint32_t now = millis();
+  if (focusOnScreen) leaveFocusView();
   const Face face = currentFace(now);
   if (face != shownFace) {
     shownFace = face;
     faceSince = now;
     displayDirty = true;
   }
-  const uint8_t frame = (uint64_t(now - faceSince) * FACE_OLED_FPS / 1000) % FACE_OLED_FRAMES;
-  if (!displayDirty &&
-      (frame == shownFrame || (state == State::Recording && now - drawnAt < RECORDING_FRAME_MS))) {
-    return;
-  }
-  memcpy(display.getBuffer(), face_oled_frames[static_cast<int>(face)][frame],
-         sizeof(face_oled_frames[0][0]));
-  if (state == State::Recording) {
-    // Progress bar in the two rows below the face.
-    const int width = static_cast<int>(OLED_WIDTH * samplesSent / RECORDING_SAMPLES);
-    display.fillRect(0, FACE_OLED_FACE_ROWS, width, OLED_HEIGHT - FACE_OLED_FACE_ROWS,
-                     SSD1306_WHITE);
-  }
-  display.display();
+  const uint8_t frame = (uint64_t(now - faceSince) * FACE_TFT_FPS / 1000) % FACE_TFT_FRAMES;
+  const int bar = state == State::Recording
+                      ? static_cast<int>(SCREEN_WIDTH * micSamples.load() / RECORDING_SAMPLES)
+                      : 0;
+  if (!displayDirty && frame == shownFrame && bar == shownBar) return;
+  // SPI writes block this task only. The audio task preempts it, so mic and speaker never wait.
+  drawFrame(face_tft_frames[static_cast<int>(face)][frame]);
+  drawBar(bar);
   shownFrame = frame;
-  drawnAt = now;
   displayDirty = false;
 }
 
-void resetRecording() {
-  if (state == State::Speaking) return;  // A reply already received keeps playing.
-  if (state == State::Recording) {
-    microphone.end();
-  }
-  state = State::Idle;
+void setState(State next) {
+  state = next;
   displayDirty = true;
 }
 
-// Plays replyAudio on the MAX98357A, one reply per notification. Runs as its own task so the
-// OLED and WebSocket keep running while it waits on the I2S DMA buffers.
-void playbackLoop(void *) {
-  static const uint8_t silence[PLAYBACK_CHUNK_BYTES] = {};
-  for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    speaker.setPins(SPEAKER_BCLK, SPEAKER_LRC, SPEAKER_DIN);
-    // Mono with both slots set sends each sample on left and right, which suits the
-    // MAX98357A's default (L+R)/2 mode.
-    if (speaker.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO,
-                      I2S_STD_SLOT_BOTH)) {
-      for (size_t offset = 0; offset < replyBytes && !playbackStop;) {
-        const size_t size = min(PLAYBACK_CHUNK_BYTES, replyBytes - offset);
-        const size_t written = speaker.write(replyAudio + offset, size);
-        if (!written) {
-          playbackFailed = true;
-          break;
-        }
-        offset += written;
-      }
-      // Push silence through the 90 ms of DMA buffers so the last word plays before the clock
-      // stops. Without a clock the amplifier shuts down, so it stays quiet between replies.
-      for (int i = 0; i < 4; ++i) speaker.write(silence, sizeof(silence));
-      speaker.end();
-    } else {
-      playbackFailed = true;
-    }
-    playbackActive = false;
-  }
-}
+bool focusActive() { return focusKind == FocusKind::Running || focusKind == FocusKind::Paused; }
 
-void startPlayback() {
-  auto *samples = reinterpret_cast<int16_t *>(replyAudio);
-  const size_t count = replyBytes / 2;
-  if (SPEAKER_VOLUME < 100) {
-    for (size_t i = 0; i < count; ++i) {
-      samples[i] = static_cast<int16_t>(int32_t(samples[i]) * int32_t(SPEAKER_VOLUME) / 100);
-    }
-  }
-  deviceLog("Playing reply: %u ms", static_cast<unsigned>(count * 1000 / SAMPLE_RATE));
+void startAlarm() {
+  alarmPending = false;
+  alarmRinging = true;
+  focusDoneAt = millis();
   playbackStop = false;
-  playbackFailed = false;
-  playbackActive = true;
-  state = State::Speaking;
-  displayDirty = true;
-  xTaskNotifyGive(playbackTask);
+  setState(State::Speaking);
+  const AudioCommand command{AudioJob::Beep, 0};
+  xQueueSend(audioCommands, &command, portMAX_DELAY);
 }
 
-void socketEvent(WStype_t type, uint8_t *payload, size_t length) {
-  switch (type) {
-    case WStype_CONNECTED:
-      connected = true;
-      displayDirty = true;
-      deviceLog("ASR connected. Press the button or enter r to record, s to stop.");
-      break;
-    case WStype_DISCONNECTED:
-      if (connected) {
-        deviceLog("ASR disconnected. Any current recording was dropped.");
-        if (state == State::Recording || state == State::Waiting) showResult(Face::Error);
+void cancelFocus(const char *why) {
+  if (focusKind == FocusKind::Idle) return;
+  deviceLog("Focus session %s.", why);
+  focusKind = FocusKind::Idle;
+  alarmPending = false;
+  if (alarmRinging) playbackStop = true;
+}
+
+void applyFocus(FocusAction action, uint32_t seconds) {
+  const uint32_t now = millis();
+  switch (action) {
+    case FocusAction::Start:
+      if (!seconds || seconds > FOCUS_MAX_SECONDS) {
+        deviceLog("Ignored focus start of %lu s.", static_cast<unsigned long>(seconds));
+        return;
       }
-      connected = false;
-      resetRecording();
+      focusTotalMs = seconds * 1000;
+      focusEndsAt = now + focusTotalMs;
+      focusKind = FocusKind::Running;
+      alarmPending = false;
+      focusViewDirty = true;
+      deviceLog("Focus session started: %lu s.", static_cast<unsigned long>(seconds));
       break;
-    case WStype_BIN:
-      if (state == State::Waiting) {
-        const size_t room = replyCapacity - replyBytes;
-        const size_t kept = length < room ? length : room;
-        if (kept) memcpy(replyAudio + replyBytes, payload, kept);
-        replyBytes += kept;
-        replyDropped += length - kept;
-      }
-      break;
-    case WStype_TEXT: {
-      if (length == 1 && payload[0] >= '0' &&
-          payload[0] <= '0' + static_cast<int>(IntentId::ScheduleReminder)) {
-        const auto intent = static_cast<IntentId>(payload[0] - '0');
-        deviceLog("Intent %d: %s", static_cast<int>(intent), INTENT_NAMES[static_cast<int>(intent)]);
-        showResult(INTENT_FACES[static_cast<int>(intent)]);
-      } else if (length == 2 && payload[0] == '-' && payload[1] == '1') {
-        deviceLog("No intent (%d)", static_cast<int>(IntentId::None));
-        showResult(Face::Clarification);
-      } else {
-        deviceLog("Unexpected ASR reply.");
-        showResult(Face::Error);
-      }
-      if (state == State::Waiting) {
-        resetRecording();
-        if (replyDropped) {
-          deviceLog("Reply longer than the %u-byte buffer. Dropped %u bytes.",
-                    static_cast<unsigned>(replyCapacity), static_cast<unsigned>(replyDropped));
-        }
-        if (replyBytes >= 2) startPlayback();
-      } else if (state == State::Recording) {
-        // An early response means the server rejected the current recording.
-        resetConnection = true;
+    case FocusAction::Pause:
+      if (focusKind == FocusKind::Running) {
+        focusLeftMs = focusRemainingMs(now);
+        focusKind = FocusKind::Paused;
+        deviceLog("Focus session paused.");
       }
       break;
-    }
-    default:
+    case FocusAction::Resume:
+      if (focusKind == FocusKind::Paused) {
+        focusEndsAt = now + focusLeftMs;
+        focusKind = FocusKind::Running;
+        deviceLog("Focus session resumed.");
+      }
+      break;
+    case FocusAction::Stop:
+      cancelFocus("stopped");
       break;
   }
+}
+
+// Ends a finished timer, starts the alarm when the speaker is free, and publishes the state
+// the server asks for with each recording.
+void updateFocus(uint32_t now) {
+  if (focusKind == FocusKind::Running && focusRemainingMs(now) == 0) {
+    focusKind = FocusKind::Done;
+    alarmPending = true;
+    focusViewDirty = true;
+    deviceLog("Focus session finished.");
+  }
+  if (alarmPending && state == State::Idle) startAlarm();
+  if (focusKind == FocusKind::Done && !alarmPending && !alarmRinging &&
+      now - focusDoneAt >= FOCUS_DONE_MS) {
+    focusKind = FocusKind::Idle;
+  }
+  focusReportKind.store(focusKind == FocusKind::Running  ? 1
+                        : focusKind == FocusKind::Paused ? 2
+                                                         : 0);
+  focusReportSeconds.store(focusActive() ? (focusRemainingMs(now) + 999) / 1000 : 0);
 }
 
 void startRecording() {
-  if (!connected) {
+  if (!connected.load()) {
     deviceLog("Wait for the ASR connection.");
     return;
   }
@@ -351,96 +918,156 @@ void startRecording() {
     deviceLog("A recording or response is already in progress.");
     return;
   }
-  // Send each step at once, so a reset during startup shows how far it got on the dashboard.
   deviceLog("Starting recording, RSSI %d dBm", WiFi.RSSI());
-  flushLogs();
-  microphone.setPins(MIC_SCK, MIC_WS, -1, MIC_SD);
-  const auto micSlot = MIC_SLOT == 0 ? I2S_STD_SLOT_LEFT : I2S_STD_SLOT_RIGHT;
-  if (!microphone.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT,
-                        I2S_SLOT_MODE_MONO, micSlot)) {
-    deviceLog("Could not start I2S. Check microphone pins.");
-    showResult(Face::Error);
-    return;
-  }
-  deviceLog("Mic started, warming up");
-  flushLogs();
-  // Discard 300 ms so the microphone can settle after its clock starts.
-  for (int chunk = 0; chunk < 6; ++chunk) {
-    if (microphone.readBytes(reinterpret_cast<char *>(slots), sizeof(slots)) != sizeof(slots)) {
-      microphone.end();
-      deviceLog("I2S warm-up failed. Check microphone wiring.");
-      showResult(Face::Error);
-      return;
-    }
-  }
-  samplesSent = 0;
-  state = State::Recording;
+  micSamples = 0;
+  micStop = MicStop::None;
   resultFace = Face::Idle;
-  deviceLog("Recording for up to 5 seconds. Press again or enter s to stop early.");
-  flushLogs();
-}
-
-void finishRecording() {
-  resetRecording();
-  if (!socket.sendTXT("END")) {
-    deviceLog("Could not send END.");
-    showResult(Face::Error);
-    socket.disconnect();
-    return;
-  }
-  waitingSince = millis();
-  replyBytes = 0;
-  replyDropped = 0;
-  state = State::Waiting;
-  deviceLog("Waiting for transcription...");
+  setState(State::Recording);
+  const AudioCommand command{AudioJob::Record, 0};
+  xQueueSend(audioCommands, &command, portMAX_DELAY);
 }
 
 void stopRecording() {
-  if (samplesSent >= MIN_SAMPLES) {
-    finishRecording();
+  if (micSamples.load() >= MIN_SAMPLES) {
+    micStop = MicStop::Finish;
   } else {
     deviceLog("Record at least 0.4 seconds before stopping.");
   }
 }
 
-void sendAudioChunk() {
-  const size_t bytesRead = microphone.readBytes(reinterpret_cast<char *>(slots), sizeof(slots));
-  constexpr size_t BYTES_PER_FRAME = sizeof(slots[0]);
-  if (!bytesRead || bytesRead % BYTES_PER_FRAME != 0) {
-    deviceLog("I2S read failed. Dropping recording.");
+// Ends a recording or wait that can't complete. A reply that is playing keeps playing.
+void failRecording() {
+  if (state == State::Recording) micStop = MicStop::Abort;
+  if (state == State::Recording || state == State::Waiting) {
     showResult(Face::Error);
-    resetRecording();
-    socket.disconnect();
-    return;
-  }
-  size_t count = bytesRead / BYTES_PER_FRAME;
-  if (count > RECORDING_SAMPLES - samplesSent) {
-    count = RECORDING_SAMPLES - samplesSent;
-  }
-  for (size_t i = 0; i < count; ++i) {
-    // Keep the top 16 bits of the selected slot and write them little-endian.
-    const uint32_t sample = slots[i];
-    pcm[2 * i] = static_cast<uint8_t>(sample >> 16);
-    pcm[2 * i + 1] = static_cast<uint8_t>(sample >> 24);
-  }
-  if (!socket.sendBIN(pcm, count * 2)) {
-    deviceLog("Could not send audio. Dropping recording.");
-    showResult(Face::Error);
-    resetRecording();
-    socket.disconnect();
-    return;
-  }
-  samplesSent += count;
-  if (samplesSent == RECORDING_SAMPLES) {
-    finishRecording();
+    setState(State::Idle);
   }
 }
 
-// Returns true once per debounced press. The button pulls BUTTON_PIN to GND.
-bool buttonPressed() {
+void startPlayback(uint32_t bytes) {
+  deviceLog("Playing reply: %u ms", static_cast<unsigned>(bytes / 2 * 1000 / SAMPLE_RATE));
+  playbackStop = false;
+  setState(State::Speaking);
+  const AudioCommand command{AudioJob::Play, bytes};
+  xQueueSend(audioCommands, &command, portMAX_DELAY);
+}
+
+void onReply(const UiEvent &event) {
+  const int32_t intent = event.value;
+  if (intent >= 0 && intent <= static_cast<int32_t>(IntentId::ScheduleReminder)) {
+    deviceLog("Intent %ld: %s", static_cast<long>(intent), INTENT_NAMES[intent]);
+    showResult(INTENT_FACES[intent]);
+  } else if (intent == static_cast<int32_t>(IntentId::None)) {
+    deviceLog("No intent (%d)", static_cast<int>(IntentId::None));
+    showResult(Face::Clarification);
+  } else {
+    deviceLog("Unexpected ASR reply.");
+    showResult(Face::Error);
+  }
+  if (state == State::Waiting) {
+    setState(State::Idle);
+    if (event.dropped) {
+      deviceLog("Reply longer than the %u-byte buffer. Dropped %u bytes.",
+                static_cast<unsigned>(replyCapacity), static_cast<unsigned>(event.dropped));
+    }
+    if (event.bytes >= 2) startPlayback(event.bytes & ~1u);
+  } else if (state == State::Recording) {
+    // An early response means the server rejected the current recording.
+    deviceLog("Resetting ASR connection after an early reply or response timeout.");
+    micStop = MicStop::Abort;
+    sendNet(NetCommand::Disconnect);
+    setState(State::Idle);
+  }
+}
+
+// Logs the least free stack each task has had so far, once per label per boot.
+void logStacks(const char *when) {
+  deviceLog("Stack free %s: net %u of %lu B, audio %u of %lu B, ui %u of %u B", when,
+            static_cast<unsigned>(uxTaskGetStackHighWaterMark(netHandle)),
+            static_cast<unsigned long>(NET_STACK),
+            static_cast<unsigned>(uxTaskGetStackHighWaterMark(audioHandle)),
+            static_cast<unsigned long>(AUDIO_STACK),
+            static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
+            static_cast<unsigned>(CONFIG_ARDUINO_LOOP_STACK_SIZE));
+}
+
+void handleEvent(const UiEvent &event) {
+  static bool loggedConnect = false;
+  static bool loggedReply = false;
+  switch (event.type) {
+    case Event::Connected:
+      displayDirty = true;
+      if (!loggedConnect) {
+        loggedConnect = true;
+        logStacks("after connect");
+      }
+      break;
+    case Event::Disconnected:
+    case Event::SendFailed:
+      failRecording();
+      break;
+    case Event::MicStarted:
+      if (state == State::Recording) {
+        deviceLog("Recording for up to 5 seconds. Press again or enter s to stop early.");
+      }
+      break;
+    case Event::MicFailed:
+      deviceLog("%s", MIC_ERRORS[event.value]);
+      // Audio already sent has to be dropped by the server, which happens on disconnect.
+      if (state == State::Recording && event.value == MicReadFailed) {
+        sendNet(NetCommand::Disconnect);
+      }
+      failRecording();
+      break;
+    case Event::MicDone:
+      if (event.bytes) {
+        deviceLog("Wi-Fi fell behind. Dropped %u ms of audio.",
+                  static_cast<unsigned>(event.bytes / 32));
+      }
+      if (event.value && state == State::Recording) {
+        waitingSince = millis();
+        setState(State::Waiting);
+        deviceLog("Waiting for transcription...");
+      }
+      break;
+    case Event::Reply:
+      onReply(event);
+      break;
+    case Event::Focus:
+      applyFocus(static_cast<FocusAction>(event.value), event.bytes);
+      break;
+    case Event::BeepDone:
+      alarmRinging = false;
+      if (event.value) deviceLog("Speaker I2S failed. Check the MAX98357A pins.");
+      setState(State::Idle);
+      break;
+    case Event::PlaybackDone:
+      if (event.value) {
+        deviceLog("Speaker I2S failed. Check the MAX98357A pins.");
+        showResult(Face::Error);
+      } else {
+        resultFace = Face::Idle;  // The face ends with the speech.
+      }
+      setState(State::Idle);
+      if (!loggedReply) {
+        loggedReply = true;
+        logStacks("after first reply");
+      }
+      break;
+  }
+}
+
+enum class ButtonAction : uint8_t { None, Press, LongHold };
+
+// A press acts at once. While a focus session is active it acts on release instead, so holding
+// the button for FOCUS_CANCEL_HOLD_MS can cancel the session without starting a recording.
+// The button pulls BUTTON_PIN to GND.
+ButtonAction buttonAction() {
   static int stable = HIGH;
   static int last = HIGH;
   static uint32_t changedAt = 0;
+  static uint32_t pressedAt = 0;
+  static bool handled = false;
   const int reading = digitalRead(BUTTON_PIN);
   const uint32_t now = millis();
   if (reading != last) {
@@ -449,14 +1076,26 @@ bool buttonPressed() {
   }
   if (reading != stable && now - changedAt >= DEBOUNCE_MS) {
     stable = reading;
-    return stable == LOW;
+    if (stable == LOW) {
+      pressedAt = now;
+      handled = !focusActive();
+      return handled ? ButtonAction::Press : ButtonAction::None;
+    }
+    if (!handled) {
+      handled = true;
+      return ButtonAction::Press;
+    }
+    return ButtonAction::None;
   }
-  return false;
+  if (stable == LOW && !handled && focusActive() && now - pressedAt >= FOCUS_CANCEL_HOLD_MS) {
+    handled = true;
+    return ButtonAction::LongHold;
+  }
+  return ButtonAction::None;
 }
 
 void onButton() {
   deviceLog("Button pressed");
-  flushLogs();
   if (state == State::Idle) {
     startRecording();
   } else if (state == State::Recording) {
@@ -468,94 +1107,72 @@ void onButton() {
     deviceLog("Still waiting for the reply.");
   }
 }
-
-// Called every loop, also while Wi-Fi is down, so a reply always finishes.
-void finishPlayback() {
-  if (state != State::Speaking || playbackActive) return;
-  if (playbackFailed) {
-    deviceLog("Speaker I2S failed. Check the MAX98357A pins.");
-    showResult(Face::Error);
-  } else {
-    showResult(resultFace);  // Hold the reply face for RESULT_FACE_MS after speaking.
-  }
-  state = State::Idle;
-  displayDirty = true;
-}
 }  // namespace
 
 void setup() {
+  logLock = xSemaphoreCreateMutex();
+  uiEvents = xQueueCreate(16, sizeof(UiEvent));
+  audioCommands = xQueueCreate(4, sizeof(AudioCommand));
+  netCommands = xQueueCreate(4, sizeof(NetCommand));
   Serial.begin(115200);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-  Wire.begin(OLED_SDA, OLED_SCL);
-  Wire.setClock(400000);
-  displayReady = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS);
-  if (!displayReady) {
-    deviceLog("OLED not found. Check SDA, SCL, power, and the 0x3C address.");
-  }
+  SPI.begin(TFT_SCLK, -1, TFT_MOSI, -1);  // GPIO 13 (MISO) stays free.
+  tft.init(240, 320);
+  tft.setRotation(1);  // Landscape, 320x240.
+  tft.setSPISpeed(TFT_SPI_HZ);
+  tft.fillScreen(BACKGROUND);
+  deviceLog("Boot, reset reason: %s", resetReason());
   updateDisplay();
   microphone.setTimeout(100);
   speaker.setTimeout(500);
   if (psramFound()) {
     replyAudio = static_cast<uint8_t *>(ps_malloc(REPLY_MAX_BYTES));
     replyCapacity = replyAudio ? REPLY_MAX_BYTES : 0;
+    micAudio = static_cast<uint8_t *>(ps_malloc(MIC_BUFFER_BYTES));
+    micCapacity = micAudio ? MIC_BUFFER_BYTES : 0;
   }
-  if (!replyAudio) {
-    replyAudio = static_cast<uint8_t *>(malloc(REPLY_FALLBACK_BYTES));
-    replyCapacity = replyAudio ? REPLY_FALLBACK_BYTES : 0;
-    deviceLog("No PSRAM. Replies are cut to %u ms. Enable PSRAM under Tools.",
-              static_cast<unsigned>(replyCapacity * 1000 / (SAMPLE_RATE * 2)));
+  if (!replyAudio || !micAudio) {
+    if (!replyAudio) {
+      replyAudio = static_cast<uint8_t *>(malloc(REPLY_FALLBACK_BYTES));
+      replyCapacity = replyAudio ? REPLY_FALLBACK_BYTES : 0;
+    }
+    if (!micAudio) {
+      micAudio = static_cast<uint8_t *>(malloc(MIC_FALLBACK_BYTES));
+      micCapacity = micAudio ? MIC_FALLBACK_BYTES : 0;
+    }
+    deviceLog("No PSRAM. Replies are cut to %u ms and Wi-Fi may fall behind after %u ms of "
+              "audio. Enable PSRAM under Tools.",
+              static_cast<unsigned>(replyCapacity * 1000 / (SAMPLE_RATE * 2)),
+              static_cast<unsigned>(micCapacity * 1000 / (SAMPLE_RATE * 2)));
   }
-  // Above the loop task's priority 1, so playback keeps the DMA fed during OLED updates.
-  xTaskCreatePinnedToCore(playbackLoop, "playback", 4096, nullptr, 2, &playbackTask, 1);
-
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  socket.begin(ASR_HOST, ASR_PORT, "/ws/asr", "");
-  socket.onEvent(socketEvent);
-  socket.setReconnectInterval(2000);
-  socket.enableHeartbeat(15000, 3000, 2);
-  deviceLog("Boot, reset reason: %s", resetReason());
+  if (!micAudio || !replyAudio) {
+    deviceLog("Out of memory for audio buffers. Halting.");
+    for (;;) delay(1000);
+  }
   deviceLog("Connecting to Wi-Fi and ASR server...");
+  xTaskCreatePinnedToCore(audioTask, "audio", AUDIO_STACK, nullptr, AUDIO_PRIORITY,
+                          &audioHandle, AUDIO_CORE);
+  xTaskCreatePinnedToCore(netTask, "net", NET_STACK, nullptr, NET_PRIORITY, &netHandle,
+                          NET_CORE);
 }
 
 void loop() {
-  finishPlayback();
-  static bool wifiWasUp = false;
-  const bool wifiUp = WiFi.status() == WL_CONNECTED;
-  if (wifiUp != wifiWasUp) {
-    wifiWasUp = wifiUp;
-    displayDirty = true;
-    if (wifiUp) {
-      deviceLog("Wi-Fi connected, IP %s, RSSI %d dBm", WiFi.localIP().toString().c_str(),
-                WiFi.RSSI());
-    } else {
-      deviceLog("Wi-Fi lost");
-    }
-  }
-  if (!wifiUp) {
-    if (connected || state == State::Recording || state == State::Waiting) {
-      resetRecording();
-      socket.disconnect();
-      connected = false;
-    }
-    updateDisplay();
-    delay(20);
-    return;
-  }
-
-  socket.loop();
-  flushLogs();
-  if (resetConnection || (state == State::Waiting && millis() - waitingSince >= REPLY_TIMEOUT_MS)) {
+  UiEvent event;
+  while (xQueueReceive(uiEvents, &event, 0) == pdTRUE) handleEvent(event);
+  if (state == State::Waiting && millis() - waitingSince >= REPLY_TIMEOUT_MS) {
     deviceLog("Resetting ASR connection after an early reply or response timeout.");
-    if (!resetConnection) showResult(Face::Error);
-    resetConnection = false;
-    resetRecording();
-    socket.disconnect();
+    sendNet(NetCommand::Disconnect);
+    failRecording();
   }
-
-  if (buttonPressed()) {
-    onButton();
+  switch (buttonAction()) {
+    case ButtonAction::Press:
+      onButton();
+      break;
+    case ButtonAction::LongHold:
+      cancelFocus("cancelled by button hold");
+      break;
+    case ButtonAction::None:
+      break;
   }
   while (Serial.available()) {
     const int command = Serial.read();
@@ -565,12 +1182,7 @@ void loop() {
       stopRecording();
     }
   }
-
+  updateFocus(millis());
   updateDisplay();
-
-  if (state == State::Recording) {
-    sendAudioChunk();
-  } else {
-    delay(2);
-  }
+  vTaskDelay(pdMS_TO_TICKS(UI_PERIOD_MS));
 }
